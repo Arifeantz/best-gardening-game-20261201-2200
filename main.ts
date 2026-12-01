@@ -5,7 +5,7 @@
 // MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,11 +17,24 @@ const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Start from a clean output tree: a repeated local run must never keep a
 // file the repository no longer has (a removed screenshot, a renamed asset).
-rmSync(out, { recursive: true, force: true });
-mkdirSync(out, { recursive: true });
+// Clear only the entries INSIDE the output directory, never the directory
+// itself: in the grader /output is a mount point this program cannot remove,
+// rename, recreate or chmod, so touching the directory itself fails.
+if (!existsSync(out)) mkdirSync(out, { recursive: true });
+else if (!lstatSync(out).isDirectory()) {
+  rmSync(out, { force: true });
+  mkdirSync(out, { recursive: true });
+} else {
+  for (const entry of readdirSync(out)) rmSync(join(out, entry), { recursive: true, force: true });
+}
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// Normalise modes: copies from the read-only repo arrive mode 0444/0555, so
+// set every copied directory 0755 and every copied file 0644 (the grader
+// requires the hand-in readable by any user).
+normaliseModes(join(out, 'game'));
+normaliseModes(join(out, 'screenshots'));
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
@@ -40,6 +53,9 @@ try {
     join(out, 'dossier.json'),
     dossier,
   );
+  // writeFileSync takes its mode from the process umask, so set dossier.json
+  // to 0644 explicitly: the grader requires every file readable by any user.
+  chmodSync(join(out, 'dossier.json'), 0o644);
   // A local run says what it handed in, so the builder can see it worked.
   console.log(`main.ts: wrote ${out}/dossier.json (${Buffer.byteLength(dossier)} bytes)`);
 } catch (err) {
@@ -48,6 +64,20 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+/** Set every directory under `root` to 0755 and every file to 0644. */
+function normaliseModes(root: string): void {
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    chmodSync(dir, 0o755);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(path);
+      else if (entry.isFile()) chmodSync(path, 0o644);
+    }
+  }
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
